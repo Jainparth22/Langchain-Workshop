@@ -4,7 +4,7 @@
 
 ## What the host needs
 
-The app loads PyTorch and two small models, so plan for **about 2 GB of RAM**. Typical 512 MB free web tiers are too small, and serverless platforms such as Vercel are not suitable.
+The app loads PyTorch and two small models. Peak memory was about **820 MB** in one measurement (Windows, demo mode, one search), so plan for **2 GB of RAM** to leave headroom. Typical 512 MB free web tiers are too small, and serverless platforms such as Vercel are not suitable.
 
 Check each provider's current free-tier terms before relying on them.
 
