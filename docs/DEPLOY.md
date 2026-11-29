@@ -8,7 +8,9 @@ The app loads PyTorch and two small models. Peak memory was about **820 MB** in 
 
 Check each provider's current free-tier terms before relying on them.
 
-## Option A: Hugging Face Spaces (free CPU tier, good for a recruiter link)
+## Option A: Hugging Face Spaces (needs a paid plan)
+
+As of 2026-11-29, creating a Docker Space requires a paid plan (PRO for personal accounts), although the CPU Basic hardware has no hourly charge. Static Spaces are free but cannot run this app. See the [Spaces overview](https://huggingface.co/docs/hub/spaces-overview) and [pricing](https://huggingface.co/pricing).
 
 1. Create a Space with the **Docker** SDK.
 2. Spaces expects `Dockerfile` at the repository root and a settings block at the top of `README.md`. In the Space's copy only:
@@ -31,7 +33,7 @@ Check each provider's current free-tier terms before relying on them.
 4. Add the **variable** `DEMO_MODE=true`. Optionally set `API_KEYS` (a secret) so you can still sign in as owner through the API.
 5. Push, wait for the build, open the Space URL.
 
-Chat history and caches are lost when the Space restarts, because free storage is temporary. The sample reports are indexed again at startup.
+Chat history and caches are lost when the Space restarts, because the Space's disk is temporary. The sample reports are indexed again at startup.
 
 ## Option B: any VM or container host
 
