@@ -19,6 +19,7 @@ _TOKEN = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)*")
 _STOPWORDS = set("a an and are as at be by for from how in is it its of on or that the to was were what which with".split())  # noqa: SIM905
 
 MODES = ("bm25", "dense", "hybrid", "hybrid_rerank")
+MAX_SECTION_CHARS = 2400
 
 
 def tokenize(text: str) -> list[str]:
@@ -32,6 +33,37 @@ def rrf(rankings: list[list[int]], weights: list[float], k: int = 60) -> list[tu
         for rank, item in enumerate(ranking, start=1):
             scores[item] = scores.get(item, 0.0) + weight / (k + rank)
     return sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
+
+
+def join_overlapping(pieces: list[str], longest: int = 200) -> str:
+    """Join neighbouring chunks, dropping the text they share."""
+    joined = pieces[0]
+    for piece in pieces[1:]:
+        shared = next((n for n in range(min(longest, len(piece), len(joined)), 11, -1)
+                       if joined.endswith(piece[:n])), 0)
+        joined += piece[shared:] if shared else "\n" + piece
+    return joined
+
+
+def whole_sections(results: list[dict], chunks: list[dict]) -> list[dict]:
+    """Small-to-big: swap each matched chunk for its full section, if that is short enough.
+
+    Matching is more precise on small chunks, but a table split in two is useless
+    to the model when only one half arrives.
+    """
+    sections: dict[tuple, list[dict]] = {}
+    for chunk in chunks:
+        sections.setdefault((chunk["document_id"], chunk["section"]), []).append(chunk)
+    expanded, seen = [], set()
+    for result in results:
+        siblings = sections[(result["document_id"], result["section"])]
+        text = join_overlapping([c["text"] for c in sorted(siblings, key=lambda c: c["ordinal"])])
+        if len(text) <= MAX_SECTION_CHARS:
+            result = {**result, "id": siblings[0]["id"], "text": text}
+        if result["id"] not in seen:
+            seen.add(result["id"])
+            expanded.append(result)
+    return expanded
 
 
 @dataclass
@@ -72,7 +104,8 @@ class KnowledgeBase:
                 self._indexes[owner] = index
             return index
 
-    def search(self, owner: str, query: str, top_n: int = 5, mode: str = "hybrid_rerank") -> list[dict]:
+    def search(self, owner: str, query: str, top_n: int = 5, mode: str = "hybrid_rerank",
+               expand: bool = False) -> list[dict]:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         index = self._index(owner)
@@ -102,4 +135,6 @@ class KnowledgeBase:
             for chunk, score in zip(results, scores):
                 chunk["rerank_score"] = round(score, 4)
             results.sort(key=lambda c: c["rerank_score"], reverse=True)
+        if expand:
+            results = whole_sections(results, index.chunks)
         return results[:top_n]

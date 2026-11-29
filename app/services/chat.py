@@ -11,6 +11,7 @@ from collections import Counter
 
 from app.core.config import Settings
 from app.guardrails.output_guard import DISCLAIMER
+from app.retrieval.hybrid import MAX_SECTION_CHARS
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +92,7 @@ class ChatService:
         calls = state.get("llm_calls", [])
         sources = [
             {"n": number, "source": s["source"], "section": s.get("section"), "page": s.get("page"),
-             "snippet": s["text"][:400], "rrf_score": s.get("rrf_score"), "rerank_score": s.get("rerank_score")}
+             "snippet": s["text"][:MAX_SECTION_CHARS], "rrf_score": s.get("rrf_score"), "rerank_score": s.get("rerank_score")}
             for number, s in enumerate(state.get("sources", []), 1)]
         answer = state["answer"]
         if status not in ("blocked", "no_evidence", "error"):

@@ -116,7 +116,7 @@ class Database:
     def load_chunks(self, owner: str) -> list[dict]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT c.id, c.text, c.section, c.page, c.vector, d.name AS source "
+                "SELECT c.id, c.document_id, c.ordinal, c.text, c.section, c.page, c.vector, d.name AS source "
                 "FROM chunks c JOIN documents d ON d.id = c.document_id "
                 "WHERE c.owner = ? ORDER BY c.id", (owner,)).fetchall()
         return [dict(r) for r in rows]

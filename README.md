@@ -4,11 +4,16 @@ Ask questions about financial documents. A LangGraph workflow plans the search, 
 
 The bundled sample reports describe **fictional companies**. This is a demonstration project: it is not hosted, not load tested and not investment advice.
 
+![The web app answering a follow-up question. The agent trace shows the number check sending the draft back, and the retry using the calculator.](docs/screenshot.png)
+
+*A real run on the fictional samples. The last bullet of the answer is the model's own interpretation: the critic let it through, which is one of the limits below.*
+
 ## What it does
 
 - **Agent graph** with a planner, a tool-using analyst and a critic that can send the work back once.
 - **Tools:** a safe calculator and a repeat document search.
 - **Hybrid retrieval:** BM25 and FAISS, fused by Reciprocal Rank Fusion, then a cross-encoder reranker.
+- **Small-to-big context:** small chunks are searched, and the model receives the whole section they came from (up to 2,400 characters), so a split table arrives complete.
 - **Trust status** on every answer: `verified`, `needs_review`, `unverified`, `rejected`, `no_evidence`, `blocked` or `error`.
 - **Web app:** live agent trace, sources, saved chats, document upload and delete.
 - **Memory:** follow-up questions are rewritten using recent turns; chats persist in SQLite.
@@ -40,7 +45,7 @@ input_guard ─┬─ blocked ────────────────�
 Two rules matter:
 
 - **Fail closed.** If the critic errors or replies with something unreadable, the answer is `unverified`, never `verified`.
-- **Two checks.** A figure that appears in no source or calculation is flagged even when the critic passes it.
+- **Two checks.** A figure that appears in no source or calculation sends the answer back for revision, and is flagged if it survives, even when the critic passes it.
 
 ## Run it
 
@@ -90,17 +95,29 @@ All endpoints except `/`, `/health` and `/docs` need the `X-API-Key` header.
 | Mode | hit@1 | hit@3 | hit@5 | MRR@5 |
 |---|---|---|---|---|
 | BM25 only | 0.46 | 0.79 | 0.88 | 0.62 |
-| Dense only | 0.63 | 0.79 | 0.88 | 0.72 |
-| Hybrid (RRF) | 0.54 | 0.71 | 0.83 | 0.65 |
+| Dense only | 0.58 | 0.79 | 0.88 | 0.70 |
+| Hybrid (RRF) | 0.50 | 0.71 | 0.83 | 0.62 |
 | Hybrid + reranker | 0.79 | 1.00 | 1.00 | 0.89 |
 
 How to read this:
 
 - This is a **very small** set: one question is about 4 points. It does not show how the system does on real filings.
-- Fusion alone scored **below** dense search here. The reranker is what makes the difference, at roughly 0.6 s per query on CPU.
+- Fusion alone scored **below** dense search here. The reranker is what makes the difference, at roughly 0.5 to 0.8 s per query on CPU.
 - An earlier version of the new chunker scored 0.33 hit@3 with reranking, because most chunks did not say which company they came from. Adding the document title and section to each chunk, recognising more headings, and accepting both ways of writing a revenue figure gave the numbers above. These changes were made after seeing the questions, so treat the figures as development results, not held-out ones.
 
-No answer-quality or end-to-end latency figures are claimed. `python -m scripts.eval_answers --ragas` measures them against your own model key.
+## Live check
+
+One run on 2026-11-29 with Groq's `gpt-oss-120b` and `gpt-oss-20b`, via `python -m scripts.eval_answers --ragas`:
+
+- 5 of 5 answers contained the expected text, including a calculator-derived growth rate and a "not in the documents" case.
+- 1,700 to 4,200 tokens and 2 to 6 seconds per question without a revision. One question that needed a revision took about 14,000 tokens and 13 seconds.
+- RAGAS on 4 of them: faithfulness 1.00, answer relevancy 0.88, context precision 0.85, context recall 1.00.
+
+This shows that the pipeline works, **not** how accurate it is: the questions are few and easy, it is a single run, and the judge is from the same model family as the writer.
+
+This run was made before the last change, which lets the number check trigger a revision.
+
+Seen in live use: the model sometimes does small arithmetic itself instead of calling the calculator. The number check catches this and asks for a revision.
 
 ## Tests
 
@@ -117,7 +134,8 @@ The tests use fake models, so they need no key and no download. They cover the g
 - The guards are pattern rules. They can be rephrased around; they are not a security boundary.
 - Text in an uploaded document can try to steer the model. It is marked as data and the tools only read, which limits the damage but does not prevent a wrong answer.
 - The number check confirms a figure exists in the evidence, not that it is used for the right thing.
-- The critic is a language model and can be wrong.
+- The critic is a language model and can be wrong. In live use it passed interpretive sentences that the sources do not state.
+- A revision roughly multiplies the token cost, and free-tier limits can make it wait.
 - Indexes are held in memory per process; run one worker. Rate limits and demo caps are also per process and reset on restart.
 - No scanned-PDF OCR, and PDF tables lose their layout.
 - API keys are the only identity: no user accounts, no key rotation.

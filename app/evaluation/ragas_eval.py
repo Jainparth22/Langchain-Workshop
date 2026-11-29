@@ -21,7 +21,8 @@ def _judge(settings):
     if settings.groq_api_key:
         from langchain_groq import ChatGroq
 
-        return ChatGroq(model=settings.groq_fast_model, api_key=settings.groq_api_key, temperature=0, max_retries=6)
+        return ChatGroq(model=settings.groq_fast_model, api_key=settings.groq_api_key, temperature=0, max_retries=6,
+                        max_tokens=4096, reasoning_effort="low" if "gpt-oss" in settings.groq_fast_model else None)
     if settings.openai_api_key:
         from langchain_openai import ChatOpenAI
 
@@ -37,6 +38,8 @@ def summarise(rows: list[dict]) -> dict:
         metrics[name] = round(sum(values) / len(values), 4) if values else None
         status[name] = "NOT_SCORED" if not values else "PASS" if metrics[name] >= threshold else "FAIL"
     return {"metrics": metrics, "threshold_status": status, "sample_count": len(rows),
+            "per_sample": [{k: (None if isinstance(r.get(k), float) and math.isnan(r[k]) else r.get(k))
+                            for k in THRESHOLDS} for r in rows],
             "overall_pass": all(v == "PASS" for v in status.values())}
 
 

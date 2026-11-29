@@ -32,7 +32,9 @@ def split_sections(text: str) -> list[tuple[str | None, str]]:
     sections: list[tuple[str | None, list[str]]] = [(None, [])]
     for line in text.splitlines():
         match = _HEADING.match(line.strip())
-        if match and (match.group("md") or sum(c.isalpha() for c in line) >= 4):
+        # "EBITDA        756        667" is a table row in capitals, not a heading
+        table_row = re.search(r"\S\s{3,}\S", line.strip()) or len(re.findall(r"\d[\d,.]*", line)) >= 3
+        if match and (match.group("md") or (not table_row and sum(c.isalpha() for c in line) >= 4)):
             sections.append(((match.group("md") or match.group("caps")).strip(), []))
         else:
             sections[-1][1].append(line)

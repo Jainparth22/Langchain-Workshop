@@ -11,7 +11,7 @@ from app.guardrails.input_guard import check_input
 from app.guardrails.output_guard import ungrounded_numbers
 from app.ingestion.chunker import chunk_segments, content_type, split_sections
 from app.ingestion.loaders import UnsupportedDocument, load_bytes
-from app.retrieval.hybrid import rrf, tokenize
+from app.retrieval.hybrid import rrf, tokenize, whole_sections
 from tests.conftest import FakeEmbedder
 
 
@@ -126,3 +126,34 @@ def test_each_chunk_says_which_document_and_section_it_is_from():
     text = "Acme Annual Report 2024\n\nBALANCE SHEET (as of December 31)\n\nCash 10 20\nDebt 30 40"
     chunks = chunk_segments([{"text": text, "page": None}], Settings(_env_file=None))
     assert chunks[-1]["section"] == "Acme Annual Report 2024 > BALANCE SHEET"
+
+
+def test_a_capitalised_table_row_is_not_a_heading():
+    text = "INCOME STATEMENT\n\nGross Profit      1,512      1,363\nEBITDA                    756         667\n"
+    sections = split_sections(text)
+    assert [title for title, _ in sections] == ["INCOME STATEMENT"] and "756" in sections[0][1]
+
+
+def test_a_split_section_reaches_the_model_whole():
+    rows = [{"id": i, "document_id": "d", "ordinal": i, "section": "INCOME", "text": t}
+            for i, t in enumerate(["Revenue 4,820 4,110\nGross profit 2,670 2,220", "Gross profit 2,670 2,220\nEBITDA 1,480 1,150"])]
+    found = whole_sections([rows[0], rows[1]], rows)
+    assert len(found) == 1
+    assert found[0]["text"] == "Revenue 4,820 4,110\nGross profit 2,670 2,220\nEBITDA 1,480 1,150"
+
+
+def test_the_judge_gets_the_models_evidence_without_the_fixed_disclaimer():
+    from app.guardrails.output_guard import DISCLAIMER
+    from scripts.eval_answers import ragas_sample
+
+    sample = ragas_sample({"question": "q", "reference": "r"}, {
+        "answer": f"Up 15.8% [1].\n\n{DISCLAIMER}", "calculations": ["(432-373)/373*100 = 15.8177"],
+        "sources": [{"source": "northwind.txt", "section": "INCOME", "snippet": "Net Income 432 373"}]})
+    assert sample["generated_answer"] == "Up 15.8% [1]."
+    assert sample["retrieved_contexts"][0] == "northwind.txt | INCOME\nNet Income 432 373"
+    assert "15.8177" in sample["retrieved_contexts"][1]
+
+
+def test_year_ranges_are_not_treated_as_figures():
+    assert ungrounded_numbers("Costs fall in FY 2025\u201126 and 2025-26.", "FY2025-FY2026") == []
+    assert ungrounded_numbers("From 2025 to 99 units", "none") == ["99"]

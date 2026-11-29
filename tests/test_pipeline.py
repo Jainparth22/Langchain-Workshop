@@ -143,3 +143,18 @@ def test_stream_sends_each_agent_step_then_the_result(alice):
     assert [e["node"] for e in events if e["type"] == "step"] == [
         "input_guard", "router", "researcher", "responder", "critic", "output_guard"]
     assert events[-1]["type"] == "result" and events[-1]["status"] == "verified"
+
+
+def test_model_specific_citation_marks_are_normalised(alice, llm):
+    alice.upload()
+    llm.script["responder"] = ["Revenue was 4,820 \u30101\u3011\u30102\u2020L3-L5\u3011\u3010calculation\u3011."]
+    assert alice.ask().json()["answer"].startswith("Revenue was 4,820 [1][2][calculation].")
+
+
+def test_an_unsupported_figure_sends_the_answer_back_even_if_the_critic_passes(alice, llm):
+    alice.upload()
+    llm.script["responder"] = ["Revenue was 4,820, a gap of 7,777 [1].", "Revenue was 4,820 [1]."]
+    body = alice.ask().json()
+    assert body["status"] == "verified" and body["revision_count"] == 1
+    retry = [text for agent, text in llm.calls if agent == "responder"][1]
+    assert "Previous answer:\nRevenue was 4,820, a gap of 7,777" in retry

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import operator
+import re
 import time
 from typing import Annotated, TypedDict
 
@@ -54,6 +55,12 @@ class AgentState(TypedDict, total=False):
     llm_calls: Annotated[list[dict], operator.add]
 
 
+def normalise_citations(text: str) -> str:
+    """Some models cite as \u30101\u3011 or \u30101\u2020L3-L5\u3011; the app uses [1]."""
+    text = re.sub("\u3010\\s*(\\d+)[^\u3011]*\u3011", r"[\1]", text)
+    return re.sub("\u3010([^\u3011]*)\u3011", r"[\1]", text)  # e.g. a "calculation" mark
+
+
 def _step(node: str, started: float, summary: str, **extra) -> dict:
     return {"node": node, "summary": summary, "ms": round((time.monotonic() - started) * 1000, 1), **extra}
 
@@ -67,6 +74,12 @@ def format_sources(sources: list[dict], start: int = 1) -> str:
         f'<source id="{number}" file="{s["source"]}" section="{s.get("section") or ""}">\n'
         f'{s["text"].replace("</source>", "")}\n</source>'
         for number, s in enumerate(sources, start))
+
+
+def evidence_text(state: AgentState) -> str:
+    """Everything a figure in the answer may legitimately come from."""
+    return "\n".join([state["standalone_question"], *state.get("calculations", []),
+                      *(f"{s.get('section') or ''}\n{s['text']}" for s in state["sources"])])
 
 
 def _history_text(history: list[dict]) -> str:
@@ -115,7 +128,7 @@ def build_graph(settings: Settings, llm: LLMGateway, knowledge_base):
         if previous and follow_up:
             queries = [follow_up]
 
-        results = [knowledge_base.search(state["owner"], q, top_n=limit) for q in queries]
+        results = [knowledge_base.search(state["owner"], q, top_n=limit, expand=True) for q in queries]
         # take the best result of each query in turn, so every query is represented
         merged, seen = list(previous), {s["id"] for s in previous}
         cap = limit + (3 if previous else 0)
@@ -140,8 +153,8 @@ def build_graph(settings: Settings, llm: LLMGateway, knowledge_base):
         critique = state.get("critique", {})
         revision = ""
         if state.get("revisions"):
-            revision = (f"\n\nA reviewer rejected your previous answer. Fix this: "
-                        f"{critique.get('revision_instructions', '')}")
+            revision = (f"\n\nA reviewer rejected your previous answer.\nPrevious answer:\n{state.get('draft', '')}\n"
+                        f"Fix this: {critique.get('revision_instructions', '')}")
 
         def prompt() -> list:
             computed = "\n".join(calculations)
@@ -161,7 +174,7 @@ def build_graph(settings: Settings, llm: LLMGateway, knowledge_base):
                 calls.append(_call("responder", reply))
                 requested = reply.message.tool_calls
                 if not requested:
-                    draft = reply.text.strip()
+                    draft = normalise_citations(reply.text.strip())
                     break
                 messages.append(reply.message)
                 for call in requested:
@@ -170,7 +183,7 @@ def build_graph(settings: Settings, llm: LLMGateway, knowledge_base):
                         output = run_calculation(argument)
                         calculations.append(output)
                     elif call["name"] == "search_documents":
-                        found = [r for r in knowledge_base.search(state["owner"], argument, top_n=3)
+                        found = [r for r in knowledge_base.search(state["owner"], argument, top_n=3, expand=True)
                                  if r["id"] not in {s["id"] for s in sources}]
                         output = format_sources(found, start=len(sources) + 1) or "No new passages found."
                         sources += found
@@ -202,8 +215,17 @@ def build_graph(settings: Settings, llm: LLMGateway, knowledge_base):
             critique = Critique.model_validate(extract_json(reply.text)).model_dump()
         except (LLMUnavailable, ValueError):
             critique = {"verdict": "UNVERIFIED"}  # fail closed: an unchecked answer is never called verified
-        revise = critique["verdict"] == "NEEDS_REVISION" and state.get("revisions", 0) < settings.max_revisions
-        summary = critique["verdict"] + (" → searching again" if revise else "")
+        # the code check can also send work back, even when the model critic is satisfied
+        missing = (output_guard.ungrounded_numbers(state["draft"], evidence_text(state))
+                   if settings.output_guard_enabled and critique["verdict"] == "PASS" else [])
+        if missing:
+            critique["revision_instructions"] = (
+                f"These figures are in no source or calculation: {', '.join(missing[:8])}. "
+                "Compute each with the calculate tool, or remove it.")
+        wants_revision = critique["verdict"] == "NEEDS_REVISION" or bool(missing)
+        revise = wants_revision and state.get("revisions", 0) < settings.max_revisions
+        summary = critique["verdict"] + (", but some figures are unsupported" if missing else "")
+        summary += " → revising" if revise else ""
         return {"critique": critique, "revise": revise, "llm_calls": calls,
                 "revisions": state.get("revisions", 0) + int(revise),
                 "trace": [_step("critic", started, summary, score=critique.get("faithfulness_score"))]}
@@ -220,9 +242,7 @@ def build_graph(settings: Settings, llm: LLMGateway, knowledge_base):
         elif not settings.output_guard_enabled:
             result = {"status": "unverified", "answer": state["draft"], "warnings": ["Output guard is disabled."]}
         else:
-            evidence = "\n".join([state["standalone_question"], *state.get("calculations", []),
-                                  *(f"{s.get('section') or ''}\n{s['text']}" for s in state["sources"])])
-            result = output_guard.assess(state["draft"], state["critique"], evidence,
+            result = output_guard.assess(state["draft"], state["critique"], evidence_text(state),
                                          settings.faithfulness_threshold)
         if input_guard.asks_for_advice(state["question"]):
             result["warnings"] = [*result["warnings"], "This assistant does not give buy or sell advice."]

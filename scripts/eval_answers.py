@@ -17,6 +17,7 @@ from pathlib import Path
 from app.api.main import create_app
 from app.core.config import Settings
 from app.evaluation.ragas_eval import run_ragas
+from app.guardrails.output_guard import DISCLAIMER
 
 CASES = [
     {"question": "What was TechNova's total revenue in FY2024?", "expect": ["4,820", "4.82"],
@@ -30,6 +31,15 @@ CASES = [
     {"question": "What is TechNova's parental leave policy?", "expect": ["not", "no "],
      "reference": "The documents do not describe a parental leave policy."},
 ]
+
+
+def ragas_sample(case: dict, result: dict) -> dict:
+    """Give the judge the same evidence the model had, and only the model's own words."""
+    evidence = [f"{s['source']} | {s['section'] or ''}\n{s['snippet']}" for s in result["sources"]]
+    if result["calculations"]:
+        evidence.append("Calculator results:\n" + "\n".join(result["calculations"]))
+    return {"question": case["question"], "ground_truth": case["reference"],
+            "generated_answer": result["answer"].replace(DISCLAIMER, "").strip(), "retrieved_contexts": evidence}
 
 
 def main() -> None:
@@ -57,9 +67,7 @@ def main() -> None:
                               "tools": [c.split(" = ")[0] for c in result["calculations"]],
                               "tokens": result["tokens"], "ms": result["total_latency_ms"],
                               "warnings": result["warnings"], "answer": result["answer"][:300]}, indent=1))
-            samples.append({"question": case["question"], "ground_truth": case["reference"],
-                            "generated_answer": result["answer"],
-                            "retrieved_contexts": [s["snippet"] for s in result["sources"]][:5]})
+            samples.append(ragas_sample(case, result))
         print(f"\n{passed}/{len(CASES)} answers contain the expected text")
         if args.ragas:
             print(json.dumps(run_ragas(samples[:4], settings, state.embedder), indent=1))

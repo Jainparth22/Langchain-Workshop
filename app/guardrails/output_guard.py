@@ -16,11 +16,13 @@ REJECTED_TEXT = ("I could not produce a reliable answer from the indexed documen
 
 _NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
 _CITATION = re.compile(r"\[\d+(?:\s*,\s*\d+)*\]")
+# the "26" in "FY2025-26" is part of a year range, not a figure
+_YEAR_RANGE = re.compile(r"((?:19|20)\d{2})\s*[-\u2010-\u2015/]\s*\d{2}(?!\d|[,.]\d)")
 
 
 def _numbers(text: str) -> list[tuple[str, float, int]]:
     found = []
-    for raw in _NUMBER.findall(_CITATION.sub(" ", text)):
+    for raw in _NUMBER.findall(_YEAR_RANGE.sub(r"\1", _CITATION.sub(" ", text))):
         clean = raw.replace(",", "").rstrip(".")
         found.append((raw.rstrip(",."), float(clean), len(clean.partition(".")[2])))
     return found
