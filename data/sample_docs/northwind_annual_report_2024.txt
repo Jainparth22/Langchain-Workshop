@@ -1,0 +1,57 @@
+Northwind Capital Systems — Annual Report FY 2024
+Note: Northwind is a fictional company. All names and figures are invented sample data.
+
+EXECUTIVE SUMMARY
+
+Northwind Capital Systems reported revenue of $3.15 billion for fiscal year 2024, up 8.6% from $2.90 billion in FY2023. Net income was $432 million, or $2.40 per diluted share, compared with $373 million in FY2023. Management attributes the slower growth to delayed renewals in the treasury software business.
+
+CONSOLIDATED INCOME STATEMENT (USD Millions)
+
+Metric                          FY2024      FY2023
+Total Revenue                   3,150       2,900
+Cost of Revenue                 1,638       1,537
+Gross Profit                    1,512       1,363
+Gross Margin                    48.0%       47.0%
+Operating Expenses                882         821
+EBITDA                            756         667
+EBITDA Margin                   24.0%       23.0%
+Depreciation & Amortization       126         125
+EBIT (Operating Income)           630         542
+Interest Expense                   54          51
+Pre-Tax Income                    576         491
+Tax Provision                     144         118
+Net Income                        432         373
+EPS (Diluted)                   $2.40       $2.08
+
+BALANCE SHEET HIGHLIGHTS (as of December 31, 2024)
+
+Total Assets:                   $6,120M
+Cash & Cash Equivalents:          $710M
+Total Debt:                     $1,860M
+Shareholders' Equity:           $2,950M
+
+CASH FLOW (FY2024)
+
+Operating Cash Flow:              $640M
+Capital Expenditures:           ($190M)
+Free Cash Flow:                   $450M
+Dividends Paid:                    $96M
+
+RISK FACTORS
+
+1. Refinancing Risk: $600 million of senior notes mature in March 2026. Refinancing at current rates would raise annual interest cost by an estimated $14 million.
+
+2. Technology Migration: About 38% of treasury software customers still run the legacy on-premise product, which reaches end of support in 2027.
+
+3. Currency Exposure: 46% of revenue is earned outside the United States. A 10% strengthening of the dollar would reduce revenue by roughly $140 million.
+
+MANAGEMENT DISCUSSION & ANALYSIS
+
+R&D investment was $252 million (8.0% of revenue), focused on cloud migration of the treasury platform and payment fraud screening.
+
+Northwind employed 8,410 people at December 31, 2024. Employee retention was 87.5%.
+
+FORWARD GUIDANCE (FY2025)
+
+Revenue:        $3.30B – $3.40B
+EBITDA Margin:  24% – 25%

@@ -1,42 +1,29 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
-# ── System dependencies ────────────────────────────────────────────────────
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
-
-# ── Working directory ──────────────────────────────────────────────────────
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HF_HOME=/app/models PIP_NO_CACHE_DIR=1
 WORKDIR /app
 
-# ── Install Python dependencies ────────────────────────────────────────────
-# Copy requirements first to leverage Docker layer caching
-COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
 
-# ── Pre-download embedding & reranker models ───────────────────────────────
-# This bakes the models into the image so runtime startup is instant.
-# ~200 MB total (MiniLM-L6-v2 + ms-marco-MiniLM-L-6-v2)
-RUN python -c "\
-from sentence_transformers import SentenceTransformer, CrossEncoder; \
+# CPU-only PyTorch first, so pip does not pull the much larger CUDA build.
+RUN pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+COPY requirements.txt requirements-core.txt ./
+RUN pip install -r requirements.txt
+
+# Download the two models at build time so startup needs no network for them.
+RUN python -c "from sentence_transformers import SentenceTransformer, CrossEncoder; \
 SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2'); \
-CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2'); \
-print('Models cached successfully')"
+CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')"
 
-# ── Copy application code ──────────────────────────────────────────────────
 COPY app/ ./app/
-COPY data/ ./data/
+COPY data/sample_docs/ ./data/sample_docs/
 
-# ── Create data directories ────────────────────────────────────────────────
-RUN mkdir -p data/faiss_index data/sample_docs
+RUN useradd --uid 1000 --create-home app && mkdir -p var/inbox && chown -R app:app var models
+USER app
 
-# ── Expose port ────────────────────────────────────────────────────────────
+ENV DB_PATH=var/finsight.db INBOX_DIR=var/inbox PORT=8000
 EXPOSE 8000
-
-# ── Health check ───────────────────────────────────────────────────────────
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD python -c "import httpx; httpx.get('http://localhost:8000/health')"
+  CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://localhost:{os.environ[\"PORT\"]}/health')"
 
-# ── Run the application ────────────────────────────────────────────────────
-CMD ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["sh", "-c", "uvicorn app.api.main:create_app --factory --host 0.0.0.0 --port ${PORT} --workers 1"]

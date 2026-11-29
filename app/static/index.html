@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FinSight AI</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div><strong>FinSight AI</strong><span class="muted"> · agents that answer from your financial documents</span></div>
+    <div class="top-actions">
+      <span id="llm-status" class="muted"></span>
+      <button id="sign-out" class="ghost" hidden>Sign out</button>
+    </div>
+  </header>
+
+  <section id="login" class="login">
+    <h1>Sign in</h1>
+    <p class="muted">Enter the API key set on this server (<code>API_KEYS</code>).</p>
+    <form id="login-form">
+      <input id="key" type="password" autocomplete="off" placeholder="API key" required>
+      <button type="submit">Continue</button>
+    </form>
+    <p id="login-error" class="error" role="alert"></p>
+  </section>
+
+  <main id="app" hidden>
+    <aside class="left">
+      <div class="panel-head"><h2>Chats</h2><button id="new-chat">New</button></div>
+      <ul id="sessions"></ul>
+      <div class="panel-head"><h2>Documents</h2></div>
+      <ul id="documents"></ul>
+      <label class="upload owner-only">Upload PDF, DOCX, CSV, TXT or MD
+        <input id="file" type="file" accept=".pdf,.docx,.csv,.txt,.md,.markdown">
+      </label>
+      <button id="samples" class="ghost owner-only">Load sample reports</button>
+      <p class="muted small">Samples describe fictional companies.</p>
+      <p id="doc-status" class="small" role="status"></p>
+    </aside>
+
+    <section class="chat">
+      <div id="messages" aria-live="polite"></div>
+      <div id="suggestions"></div>
+      <form id="ask">
+        <textarea id="question" rows="2" maxlength="2000" placeholder="Ask about the indexed documents" required></textarea>
+        <button id="send" type="submit">Ask</button>
+      </form>
+    </section>
+
+    <aside class="right">
+      <div class="panel-head"><h2>Agent trace</h2></div>
+      <ol id="trace"><li class="muted">Each step of the agent graph appears here while it runs.</li></ol>
+      <div class="panel-head"><h2>Sources</h2></div>
+      <div id="sources" class="muted">Passages used by the last answer.</div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

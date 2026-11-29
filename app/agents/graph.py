@@ -1,147 +1,246 @@
-"""
-app/agents/graph.py
---------------------
-LangGraph StateGraph — the heart of FinSight AI's multi-agent orchestration.
+"""The LangGraph workflow.
 
-Design Decision:
-  WHY LangGraph over vanilla LangChain chains?
-  - LangChain chains are linear: A → B → C. No branching, no loops, no state.
-  - LangGraph adds:
-      * Stateful execution: shared typed State dict flows through all nodes.
-      * Conditional edges: route based on runtime outputs (e.g., Critic verdict).
-      * Cycles: Critic can send control back to Researcher for re-research.
-      * Interruption: can pause for human approval in high-stakes queries.
-      * Built-in checkpointing: resume interrupted workflows.
+    input_guard ─┬─ blocked ──────────────────────────────► END
+                 └► router ─► researcher ─┬─ no evidence ─► output_guard ─► END
+                                  ▲       └► responder ◄──► tools (search, calculate)
+                                  │              │
+                                  │           critic ─┬─ accept ─► output_guard ─► END
+                                  └──── revise ◄──────┘   (at most MAX_REVISIONS times)
 
-  STATE DESIGN:
-  - Typed TypedDict ensures all agents read/write consistent fields.
-  - Immutable source fields (query, session_id) prevent accidental mutation.
-  - Mutable result fields are appended/overwritten by each agent.
-
-  GRAPH TOPOLOGY:
-  
-  ┌─────────┐    ┌────────────┐    ┌────────────┐
-  │  INPUT  │───▶│   ROUTER   │───▶│ RESEARCHER │
-  │  GUARD  │    │            │    │            │
-  └─────────┘    └────────────┘    └─────┬──────┘
-                                         │
-                                    ┌────▼──────┐
-                                    │ RESPONDER │
-                                    └─────┬─────┘
-                                          │
-                                    ┌─────▼─────┐
-                    ┌──────────────▶│  CRITIC   │
-                    │               └─────┬─────┘
-                    │                     │
-                    │          PASS / FAIL / NEEDS_REVISION
-                    │                     │
-                    │  NEEDS_REVISION ◀───┤
-                    │                     │
-                    │               ┌─────▼──────┐
-                    └───────────────│   OUTPUT   │
-                    (max 2 loops)   │   GUARD    │
-                                    └─────┬──────┘
-                                          │
-                                    Final Response
+Router, Responder and Critic call a language model. Researcher and the two
+guards are ordinary code.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+import operator
+import time
+from typing import Annotated, TypedDict
 
-from langchain_core.messages import BaseMessage
-from langgraph.graph import END, StateGraph
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langgraph.graph import END, START, StateGraph
 
-from app.agents.researcher import researcher_node
-from app.agents.responder import responder_node
-from app.agents.critic import critic_node
-from app.agents.router import router_node
-from app.guardrails.input_guard import input_guard_node
-from app.guardrails.output_guard import output_guard_node
-from app.agents.state import AgentState
+from app.agents import prompts
+from app.agents.parsing import Critique, Plan, extract_json
+from app.agents.tools import TOOLS, run_calculation
+from app.core.config import Settings
+from app.core.llm import LLMGateway, LLMUnavailable
+from app.guardrails import input_guard, output_guard
 
 logger = logging.getLogger(__name__)
 
-MAX_REVISION_LOOPS = 2  # Prevent infinite cycles
+SOURCES_BY_TIER = {1: 3, 2: 5, 3: 7}
 
 
-def _should_revise(state: AgentState) -> str:
-    """
-    Conditional edge: decide next node based on Critic verdict.
-
-    Returns:
-        "revise"    → back to researcher (re-research with critic instructions)
-        "finish"    → proceed to output guard
-    """
-    verdict = state.get("critic_verdict", "PASS")
-    revision_count = state.get("revision_count", 0)
-
-    if verdict == "NEEDS_REVISION" and revision_count < MAX_REVISION_LOOPS:
-        logger.info(
-            "Critic verdict: NEEDS_REVISION (loop %d/%d). Sending back to researcher.",
-            revision_count + 1, MAX_REVISION_LOOPS,
-        )
-        return "revise"
-
-    if verdict == "FAIL":
-        logger.warning(
-            "Critic verdict: FAIL. Returning safe fallback response."
-        )
-        return "finish"
-
-    return "finish"
+class AgentState(TypedDict, total=False):
+    owner: str
+    question: str
+    history: list[dict]
+    standalone_question: str
+    tier: int
+    search_queries: list[str]
+    sources: list[dict]
+    calculations: list[str]
+    draft: str
+    critique: dict
+    revisions: int
+    revise: bool
+    status: str
+    answer: str
+    warnings: list[str]
+    # these two are appended to by every node
+    trace: Annotated[list[dict], operator.add]
+    llm_calls: Annotated[list[dict], operator.add]
 
 
-def build_graph() -> Any:
-    """
-    Compile and return the FinSight AI LangGraph StateGraph.
-
-    Returns:
-        A compiled LangGraph Runnable (supports .invoke and .astream).
-    """
-    workflow = StateGraph(AgentState)
-
-    # ── Register nodes ────────────────────────────────────────────────────
-    workflow.add_node("input_guard", input_guard_node)
-    workflow.add_node("router", router_node)
-    workflow.add_node("researcher", researcher_node)
-    workflow.add_node("responder", responder_node)
-    workflow.add_node("critic", critic_node)
-    workflow.add_node("output_guard", output_guard_node)
-
-    # ── Define edges (execution flow) ─────────────────────────────────────
-    workflow.set_entry_point("input_guard")
-    workflow.add_edge("input_guard", "router")
-    workflow.add_edge("router", "researcher")
-    workflow.add_edge("researcher", "responder")
-    workflow.add_edge("responder", "critic")
-
-    # Conditional edge from critic: revise loop or finish
-    workflow.add_conditional_edges(
-        "critic",
-        _should_revise,
-        {
-            "revise": "researcher",   # Loop back for re-research
-            "finish": "output_guard",  # Proceed to output validation
-        },
-    )
-
-    workflow.add_edge("output_guard", END)
-
-    # Compile with checkpointing for session continuity
-    graph = workflow.compile()
-    logger.info("LangGraph StateGraph compiled successfully.")
-    return graph
+def _step(node: str, started: float, summary: str, **extra) -> dict:
+    return {"node": node, "summary": summary, "ms": round((time.monotonic() - started) * 1000, 1), **extra}
 
 
-# Singleton compiled graph (instantiate once per process)
-_graph = None
+def _call(role: str, reply) -> dict:
+    return {"role": role, "provider": reply.provider, "tokens": reply.tokens}
 
 
-def get_graph() -> Any:
-    """Return the singleton compiled graph."""
-    global _graph
-    if _graph is None:
-        _graph = build_graph()
-    return _graph
+def format_sources(sources: list[dict], start: int = 1) -> str:
+    return "\n\n".join(
+        f'<source id="{number}" file="{s["source"]}" section="{s.get("section") or ""}">\n'
+        f'{s["text"].replace("</source>", "")}\n</source>'
+        for number, s in enumerate(sources, start))
+
+
+def _history_text(history: list[dict]) -> str:
+    return "\n".join(f"{m['role']}: {m['content'][:300]}" for m in history) or "(none)"
+
+
+def build_graph(settings: Settings, llm: LLMGateway, knowledge_base):
+    def guard_node(state: AgentState) -> dict:
+        started = time.monotonic()
+        safe, reason = (input_guard.check_input(state["question"])
+                        if settings.input_guard_enabled else (True, ""))
+        if safe:
+            return {"revisions": 0, "calculations": [], "warnings": [],
+                    "trace": [_step("input_guard", started, "passed")]}
+        return {"status": "blocked", "answer": f"This question cannot be processed. {reason}",
+                "warnings": [reason], "sources": [], "trace": [_step("input_guard", started, "blocked")]}
+
+    def router_node(state: AgentState) -> dict:
+        started = time.monotonic()
+        question = state["question"]
+        calls, fallback = [], False
+        try:
+            reply = llm.chat("fast", [
+                SystemMessage(content=prompts.ROUTER),
+                HumanMessage(content=f"Conversation:\n{_history_text(state.get('history', []))}\n\n"
+                                     f"New question: {question}")])
+            calls.append(_call("router", reply))
+            plan = Plan.model_validate(extract_json(reply.text))
+        except (LLMUnavailable, ValueError):
+            fallback = True
+            previous = next((m["content"] for m in reversed(state.get("history", [])) if m["role"] == "user"), "")
+            plan = Plan(standalone_question=question, tier=2,
+                        search_queries=[f"{previous} {question}".strip()])
+        summary = (f"tier {plan.tier}, {len(plan.search_queries)} search quer"
+                   f"{'y' if len(plan.search_queries) == 1 else 'ies'}" + (" (fallback plan)" if fallback else ""))
+        return {"standalone_question": plan.standalone_question, "tier": plan.tier,
+                "search_queries": plan.search_queries or [question], "llm_calls": calls,
+                "trace": [_step("router", started, summary, queries=plan.search_queries)]}
+
+    def researcher_node(state: AgentState) -> dict:
+        started = time.monotonic()
+        limit = SOURCES_BY_TIER[state.get("tier", 2)]
+        queries = list(state["search_queries"])
+        previous = state.get("sources", [])  # non-empty on a revision
+        follow_up = state.get("critique", {}).get("follow_up_query", "").strip()
+        if previous and follow_up:
+            queries = [follow_up]
+
+        results = [knowledge_base.search(state["owner"], q, top_n=limit) for q in queries]
+        # take the best result of each query in turn, so every query is represented
+        merged, seen = list(previous), {s["id"] for s in previous}
+        cap = limit + (3 if previous else 0)
+        for position in range(limit):
+            for found in results:
+                if position < len(found) and found[position]["id"] not in seen and len(merged) < cap:
+                    merged.append(found[position])
+                    seen.add(found[position]["id"])
+
+        update = {"sources": merged, "trace": [_step(
+            "researcher", started, f"{len(merged)} passages from {len({s['source'] for s in merged})} document(s)",
+            queries=queries)]}
+        if not merged:
+            update["critique"] = {"verdict": "NO_EVIDENCE"}
+        return update
+
+    def responder_node(state: AgentState) -> dict:
+        started = time.monotonic()
+        question = state["standalone_question"]
+        sources = list(state["sources"])
+        calculations = list(state.get("calculations", []))
+        critique = state.get("critique", {})
+        revision = ""
+        if state.get("revisions"):
+            revision = (f"\n\nA reviewer rejected your previous answer. Fix this: "
+                        f"{critique.get('revision_instructions', '')}")
+
+        def prompt() -> list:
+            computed = "\n".join(calculations)
+            return [SystemMessage(content=prompts.RESPONDER), HumanMessage(content=(
+                f"Sources:\n{format_sources(sources)}\n\n"
+                + (f"Calculations so far:\n{computed}\n\n" if computed else "")
+                + f"Conversation:\n{_history_text(state.get('history', []))}\n\n"
+                  f"Question: {question}{revision}"))]
+
+        messages, tool_log, calls, draft = prompt(), [], [], ""
+        try:
+            for step in range(settings.max_tool_steps + 1):
+                last = step == settings.max_tool_steps
+                # on the last step start clean, without tools, so the model has to answer
+                reply = llm.chat("smart", prompt() if last else messages,
+                                 tools=None if last or not settings.max_tool_steps else TOOLS)
+                calls.append(_call("responder", reply))
+                requested = reply.message.tool_calls
+                if not requested:
+                    draft = reply.text.strip()
+                    break
+                messages.append(reply.message)
+                for call in requested:
+                    argument = str(next(iter(call["args"].values()), ""))[:300]
+                    if call["name"] == "calculate":
+                        output = run_calculation(argument)
+                        calculations.append(output)
+                    elif call["name"] == "search_documents":
+                        found = [r for r in knowledge_base.search(state["owner"], argument, top_n=3)
+                                 if r["id"] not in {s["id"] for s in sources}]
+                        output = format_sources(found, start=len(sources) + 1) or "No new passages found."
+                        sources += found
+                    else:
+                        output = "Unknown tool."
+                    tool_log.append({"tool": call["name"], "input": argument})
+                    messages.append(ToolMessage(content=output, tool_call_id=call["id"]))
+        except LLMUnavailable as exc:
+            logger.warning("Responder has no model", extra={"data": {"reason": str(exc)}})
+
+        summary = f"drafted answer, {len(tool_log)} tool call(s)" if draft else "no answer from any model"
+        update = {"draft": draft, "sources": sources, "calculations": calculations, "llm_calls": calls,
+                  "trace": [_step("responder", started, summary, tools=tool_log)]}
+        if not draft:
+            update["critique"] = {"verdict": "NO_ANSWER"}
+        return update
+
+    def critic_node(state: AgentState) -> dict:
+        started = time.monotonic()
+        calls = []
+        try:
+            reply = llm.chat("fast", [
+                SystemMessage(content=prompts.CRITIC),
+                HumanMessage(content=(
+                    f"Question: {state['standalone_question']}\n\nSources:\n{format_sources(state['sources'])}\n\n"
+                    f"Calculations:\n{chr(10).join(state.get('calculations', [])) or '(none)'}\n\n"
+                    f"Answer to check:\n{state['draft']}"))])
+            calls.append(_call("critic", reply))
+            critique = Critique.model_validate(extract_json(reply.text)).model_dump()
+        except (LLMUnavailable, ValueError):
+            critique = {"verdict": "UNVERIFIED"}  # fail closed: an unchecked answer is never called verified
+        revise = critique["verdict"] == "NEEDS_REVISION" and state.get("revisions", 0) < settings.max_revisions
+        summary = critique["verdict"] + (" → searching again" if revise else "")
+        return {"critique": critique, "revise": revise, "llm_calls": calls,
+                "revisions": state.get("revisions", 0) + int(revise),
+                "trace": [_step("critic", started, summary, score=critique.get("faithfulness_score"))]}
+
+    def output_node(state: AgentState) -> dict:
+        started = time.monotonic()
+        verdict = state.get("critique", {}).get("verdict")
+        if verdict == "NO_EVIDENCE":
+            result = {"status": "no_evidence", "warnings": [],
+                      "answer": "No relevant passages are indexed. Upload a document or load the samples first."}
+        elif verdict == "NO_ANSWER":
+            result = {"status": "error", "warnings": ["No language model answered. Check the API key and quota."],
+                      "answer": "The answer could not be generated. The passages that were found are listed below."}
+        elif not settings.output_guard_enabled:
+            result = {"status": "unverified", "answer": state["draft"], "warnings": ["Output guard is disabled."]}
+        else:
+            evidence = "\n".join([state["standalone_question"], *state.get("calculations", []),
+                                  *(f"{s.get('section') or ''}\n{s['text']}" for s in state["sources"])])
+            result = output_guard.assess(state["draft"], state["critique"], evidence,
+                                         settings.faithfulness_threshold)
+        if input_guard.asks_for_advice(state["question"]):
+            result["warnings"] = [*result["warnings"], "This assistant does not give buy or sell advice."]
+        return {**result, "trace": [_step("output_guard", started, result["status"])]}
+
+    graph = StateGraph(AgentState)
+    for name, node in [("input_guard", guard_node), ("router", router_node), ("researcher", researcher_node),
+                       ("responder", responder_node), ("critic", critic_node), ("output_guard", output_node)]:
+        graph.add_node(name, node)
+    graph.add_edge(START, "input_guard")
+    graph.add_conditional_edges("input_guard", lambda s: END if s.get("status") == "blocked" else "router",
+                                [END, "router"])
+    graph.add_edge("router", "researcher")
+    graph.add_conditional_edges("researcher", lambda s: "responder" if s["sources"] else "output_guard",
+                                ["responder", "output_guard"])
+    graph.add_conditional_edges("responder", lambda s: "critic" if s["draft"] else "output_guard",
+                                ["critic", "output_guard"])
+    graph.add_conditional_edges("critic", lambda s: "researcher" if s["revise"] else "output_guard",
+                                ["researcher", "output_guard"])
+    graph.add_edge("output_guard", END)
+    return graph.compile()

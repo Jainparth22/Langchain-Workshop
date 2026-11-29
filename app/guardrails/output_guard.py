@@ -1,105 +1,77 @@
-"""
-app/guardrails/output_guard.py
--------------------------------
-Output safety guardrail — validates the Responder's answer before delivery.
+"""Decide how much an answer can be trusted before it is returned.
 
-CHECKS PERFORMED:
-1. Faithfulness threshold: if Critic score < threshold, return safe fallback.
-2. Investment advice disclaimer enforcement.
-3. Hallucination flag injection if Critic detected fabrications.
-4. Empty/error response detection.
+Two independent signals: the Critic's judgement (a model), and a plain code
+check that every figure in the answer appears in the evidence.
 """
 
 from __future__ import annotations
 
-import logging
+import re
 
-from app.agents.state import AgentState
-from app.core.config import get_settings
+DISCLAIMER = ("This information comes from the indexed documents and is for information only. "
+              "It is not investment advice.")
 
-logger = logging.getLogger(__name__)
+REJECTED_TEXT = ("I could not produce a reliable answer from the indexed documents, so the draft was withheld. "
+                 "Try rephrasing the question or adding the relevant document.")
 
-_INVESTMENT_DISCLAIMER = (
-    "\n\n---\n"
-    "⚠️ **Disclaimer:** This information is sourced from indexed financial documents "
-    "and is provided for informational purposes only. It does not constitute "
-    "investment advice. Please consult a qualified financial advisor before "
-    "making any investment decisions."
-)
-
-_SAFE_FALLBACK = (
-    "I was unable to generate a reliable answer for this query based on the "
-    "available documents. The information may not be present in the indexed "
-    "knowledge base, or the generated answer did not meet quality thresholds. "
-    "Please try rephrasing your question or upload additional relevant documents."
-)
+_NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
+_CITATION = re.compile(r"\[\d+(?:\s*,\s*\d+)*\]")
 
 
-def output_guard_node(state: AgentState) -> AgentState:
+def _numbers(text: str) -> list[tuple[str, float, int]]:
+    found = []
+    for raw in _NUMBER.findall(_CITATION.sub(" ", text)):
+        clean = raw.replace(",", "").rstrip(".")
+        found.append((raw.rstrip(",."), float(clean), len(clean.partition(".")[2])))
+    return found
+
+
+def ungrounded_numbers(answer: str, evidence: str) -> list[str]:
+    """Figures in the answer that appear nowhere in the evidence.
+
+    Allows rounding and a thousand-fold unit change (4,820 million = 4.82 billion).
+    Small counts and years are ignored.
     """
-    Post-process and validate the draft response.
+    known = {value for _, value, _ in _numbers(evidence)}
+    # figures glued to letters in the sources, such as FY2024, still count as seen
+    known |= {float(m) for m in re.findall(r"\d+(?:\.\d+)?", evidence.replace(",", ""))}
+    missing = []
+    for raw, value, decimals in _numbers(answer):
+        if decimals == 0 and (value <= 12 or 1900 <= value <= 2100):
+            continue
+        tolerance = 0.5 * 10 ** -decimals + 1e-9
+        if not any(abs(k * scale - value) <= tolerance for k in known for scale in (1, 0.001, 1000)):
+            missing.append(raw)
+    return list(dict.fromkeys(missing))
 
-    Decisions:
-    - FAIL verdict → replace with safe fallback.
-    - Low faithfulness score → add uncertainty warning.
-    - Hallucinations detected → prepend warning to response.
-    - All responses → append investment disclaimer.
-    """
-    settings = get_settings()
-    draft = state.get("draft_response", "")
-    verdict = state.get("critic_verdict", "PASS")
-    critic_feedback = state.get("critic_feedback", {})
 
-    # Critic FAIL → safe fallback
+def assess(draft: str, critique: dict, evidence: str, threshold: float) -> dict:
+    """Return {status, answer, warnings}. status: verified | needs_review | unverified | rejected."""
+    verdict = critique.get("verdict", "UNVERIFIED")
+    warnings: list[str] = []
+
     if verdict == "FAIL":
-        logger.warning("Output guard: FAIL verdict. Returning safe fallback.")
-        return {
-            **state,
-            "final_response": _SAFE_FALLBACK + _INVESTMENT_DISCLAIMER,
-            "output_safe": False,
-        }
+        return {"status": "rejected", "answer": REJECTED_TEXT, "warnings": ["The Critic rejected the draft."]}
 
-    # Empty response check
-    if not draft or len(draft.strip()) < 10:
-        logger.warning("Output guard: Empty or minimal response detected.")
-        return {
-            **state,
-            "final_response": _SAFE_FALLBACK + _INVESTMENT_DISCLAIMER,
-            "output_safe": False,
-        }
+    status = "verified"
+    if verdict == "UNVERIFIED":
+        status = "unverified"
+        warnings.append("The Critic could not check this answer. Verify it against the sources.")
+    else:
+        score = critique.get("faithfulness_score")
+        if verdict != "PASS":
+            status = "needs_review"
+            warnings.append("The Critic still had concerns after the allowed revisions.")
+        if score is None or score < threshold:
+            status = "needs_review"
+            warnings.append("The Critic's faithfulness score is low or missing.")
+        if critique.get("unsupported_claims"):
+            status = "needs_review"
+            warnings += [f"Not supported by the sources: {c}" for c in critique["unsupported_claims"][:5]]
 
-    final = draft
+    missing = ungrounded_numbers(draft, evidence)
+    if missing:
+        status = "needs_review" if status == "verified" else status
+        warnings.append("Figures not found in the sources or calculations: " + ", ".join(missing[:8]))
 
-    # Low faithfulness warning
-    faithfulness = critic_feedback.get("faithfulness_score", 1.0)
-    if faithfulness is not None and faithfulness < settings.hallucination_threshold:
-        logger.warning(
-            "Low faithfulness score (%.2f < %.2f). Adding uncertainty warning.",
-            faithfulness, settings.hallucination_threshold,
-        )
-        final = (
-            "⚠️ **Note:** The confidence in this answer's accuracy is below the "
-            f"threshold (score: {faithfulness:.2f}). Please verify against source documents.\n\n"
-            + final
-        )
-
-    # Hallucination flag injection
-    hallucinations = critic_feedback.get("hallucinations_detected", [])
-    if hallucinations:
-        hal_list = "\n".join(f"  - {h}" for h in hallucinations)
-        final = (
-            f"⚠️ **Potential inaccuracies detected:**\n{hal_list}\n\n"
-            + final
-        )
-        logger.warning(
-            "Output guard: %d hallucinations flagged by Critic.", len(hallucinations)
-        )
-
-    # Always append investment disclaimer
-    final += _INVESTMENT_DISCLAIMER
-
-    return {
-        **state,
-        "final_response": final,
-        "output_safe": True,
-    }
+    return {"status": status, "answer": draft, "warnings": warnings}

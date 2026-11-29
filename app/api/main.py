@@ -1,104 +1,95 @@
-"""
-app/api/main.py
-----------------
-FastAPI application entrypoint for FinSight AI.
+"""Application factory.
 
-Endpoints:
-  POST /chat                   — Multi-agent financial Q&A
-  POST /ingest/file            — Upload and index a document
-  POST /ingest/directory       — Index all documents in a directory
-  POST /evaluate               — Run RAGAS quality evaluation
-  GET  /sessions/{session_id}  — Get conversation history
-  DELETE /sessions/{session_id}— Delete a session
-  GET  /health                 — Service health check
-  GET  /docs                   — Swagger UI (auto-generated)
+Run with:  uvicorn app.api.main:create_app --factory
+Tests pass in fake models; production builds the real ones.
 """
 
 from __future__ import annotations
 
 import logging
+import os
+import uuid
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
-from app.api.middleware.auth import APIKeyMiddleware
-from app.api.middleware.rate_limit import RateLimitMiddleware
-from app.api.routes import chat, evaluate, health, ingest, sessions
-from app.core.config import get_settings
-from app.core.exceptions import FinSightBaseException, GuardrailViolation
-from app.logging_.tracker import setup_logging
+from app.agents.graph import build_graph
+from app.api.routes import router
+from app.api.security import DEMO_CORPUS, SlidingWindow
+from app.core.config import Settings, get_settings
+from app.core.llm import LLMGateway
+from app.core.logging import setup_logging
+from app.ingestion.service import IngestionService
+from app.retrieval.hybrid import KnowledgeBase
+from app.retrieval.models import CachedEmbedder, CrossEncoderReranker, SentenceEmbedder
+from app.services.chat import ChatService
+from app.storage.db import Database
 
-# Initialise structured logging before anything else
-setup_logging()
 logger = logging.getLogger(__name__)
-
-settings = get_settings()
-
-# ── FastAPI App ────────────────────────────────────────────────────────────
-app = FastAPI(
-    title=settings.app_name,
-    version=settings.app_version,
-    description=settings.app_description,
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_tags=[
-        {"name": "Chat", "description": "Multi-agent financial Q&A pipeline"},
-        {"name": "Ingest", "description": "Document ingestion and indexing"},
-        {"name": "Evaluate", "description": "RAGAS quality evaluation"},
-        {"name": "Sessions", "description": "Conversation history management"},
-        {"name": "Health", "description": "Service health and metrics"},
-    ],
-)
-
-# ── Middleware ─────────────────────────────────────────────────────────────
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Restrict in production
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-app.add_middleware(APIKeyMiddleware)
-app.add_middleware(RateLimitMiddleware)
-
-# ── Routers ────────────────────────────────────────────────────────────────
-app.include_router(chat.router, prefix="/chat", tags=["Chat"])
-app.include_router(ingest.router, prefix="/ingest", tags=["Ingest"])
-app.include_router(evaluate.router, prefix="/evaluate", tags=["Evaluate"])
-app.include_router(sessions.router, prefix="/sessions", tags=["Sessions"])
-app.include_router(health.router, tags=["Health"])
+STATIC = Path(__file__).resolve().parent.parent / "static"
+CSP = ("default-src 'self'; frame-ancestors 'self' https://huggingface.co; "
+       "base-uri 'none'; form-action 'self'")
 
 
-# ── Global Exception Handlers ─────────────────────────────────────────────
-@app.exception_handler(GuardrailViolation)
-async def guardrail_handler(request, exc: GuardrailViolation):
-    return JSONResponse(
-        status_code=422,
-        content={
-            "error": "guardrail_violation",
-            "guard_type": exc.guard_type,
-            "message": exc.message,
-        },
-    )
+def create_app(settings: Settings | None = None, llm=None, embedder=None, reranker=None) -> FastAPI:
+    settings = settings or get_settings()
+    setup_logging(settings.log_level)
+    if not settings.api_keys and not settings.demo_mode:
+        raise RuntimeError(
+            "API_KEYS is not set. Create one with:  "
+            'python -c "import secrets; print(secrets.token_urlsafe(24))"  and put it in .env')
+    if settings.langchain_tracing_v2 and settings.langchain_api_key:
+        os.environ.update(LANGCHAIN_TRACING_V2="true", LANGCHAIN_API_KEY=settings.langchain_api_key,
+                          LANGCHAIN_PROJECT=settings.langchain_project)
 
+    db = Database(settings.db_path)
+    embedder = CachedEmbedder(embedder or SentenceEmbedder(settings.embedding_model, settings.device), db)
+    if reranker is None and settings.reranker_enabled:
+        reranker = CrossEncoderReranker(settings.reranker_model, settings.device)
+    llm = llm or LLMGateway(settings)
+    knowledge_base = KnowledgeBase(db, embedder, reranker if settings.reranker_enabled else None,
+                                   top_k=settings.retriever_top_k, alpha=settings.hybrid_alpha)
 
-@app.exception_handler(FinSightBaseException)
-async def finsight_exception_handler(request, exc: FinSightBaseException):
-    return JSONResponse(
-        status_code=500,
-        content={"error": type(exc).__name__, "message": exc.message},
-    )
+    app = FastAPI(title=settings.app_name, version=settings.app_version,
+                  description="Multi-agent question answering over financial documents.")
+    state = app.state
+    state.settings, state.db, state.llm, state.embedder = settings, db, llm, embedder
+    state.knowledge_base = knowledge_base  # one instance, shared by ingestion and chat
+    state.ingestion = IngestionService(settings, db, embedder)
+    state.chat = ChatService(settings, db, llm, build_graph(settings, llm, knowledge_base))
+    state.requests, state.failures = SlidingWindow(), SlidingWindow()
+    state.demo_day = SlidingWindow(window=86_400)
+    if settings.demo_mode:
+        state.ingestion.ingest_folder(DEMO_CORPUS, settings.sample_dir)
 
+    if settings.cors_origins:
+        app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins,
+                           allow_methods=["GET", "POST", "DELETE"], allow_headers=["X-API-Key", "Content-Type"])
 
-@app.on_event("startup")
-async def startup():
-    logger.info(
-        "FinSight AI v%s starting up | debug=%s",
-        settings.app_version,
-        settings.debug,
-    )
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path == "/" or request.url.path.startswith("/static"):
+            response.headers["Content-Security-Policy"] = CSP
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
+    @app.exception_handler(Exception)
+    async def unexpected(request: Request, exc: Exception):
+        reference = uuid.uuid4().hex[:12]
+        logger.error("unhandled error", exc_info=exc, extra={"data": {"reference": reference}})
+        return JSONResponse(status_code=500, content={"detail": f"Internal error. Reference: {reference}"})
 
-@app.on_event("shutdown")
-async def shutdown():
-    logger.info("FinSight AI shutting down.")
+    @app.get("/", include_in_schema=False)
+    def home():
+        return FileResponse(STATIC / "index.html")
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.include_router(router)
+    logger.info("application ready", extra={"data": {"llm_providers": llm.providers}})
+    return app

@@ -1,0 +1,17 @@
+# Everything except the local ML models (enough for tests).
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+python-multipart==0.0.34
+pydantic==2.14.4
+pydantic-settings==2.16.3
+langgraph==1.2.24
+langchain-core==1.8.5
+langchain-groq==1.2.1
+langchain-openai==1.8.5
+langchain-ollama==1.2.0
+langchain-text-splitters==1.2.0
+faiss-cpu==1.16.0
+numpy==2.5.5
+rank-bm25==0.2.2
+pypdf==7.2.0
+python-docx==1.2.0

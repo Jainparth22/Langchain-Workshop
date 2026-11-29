@@ -1,0 +1,3 @@
+# Optional, only for POST /evaluate and scripts.eval_answers --ragas.
+ragas==0.4.4
+langchain-community==0.4.2

@@ -1,223 +1,107 @@
-"""
-app/ingestion/chunker.py
-------------------------
-Adaptive chunking strategies for financial documents.
+"""Split documents into chunks.
 
-Design Decision:
-  WHY RecursiveCharacterTextSplitter as default?
-  - Respects natural language boundaries: paragraph → sentence → word → char.
-  - Avoids splitting mid-sentence, which destroys semantic coherence.
-  - Financial documents mix dense prose (MD&A, Risk Factors) with exact numbers;
-    preserving sentence boundaries is critical.
+Text is first cut at section headings, and each chunk remembers the document
+title and its heading ("Acme Annual Report > BALANCE SHEET"). Both are searched
+together with the chunk, so a bare row such as "EBITDA 1,480" still says which
+company and which statement it belongs to.
 
-  WHY two chunk sizes (narrative vs tabular)?
-  - Narrative text (MD&A, Risk Factors, Footnotes): chunk_size=512.
-      Larger chunks → more context → better reasoning on multi-sentence answers.
-  - Tabular / structured data (Income Statement, Balance Sheet): chunk_size=256.
-      Smaller chunks → one data row per chunk → retriever finds exact figures.
-
-  WHY chunk_overlap=64?
-  - Prevents "straddled" answers that split across chunk boundaries.
-  - 12.5% overlap is empirically optimal: higher → redundancy, lower → gaps.
-
-  WHY NOT semantic chunking?
-  - Semantic chunking (embedding-based boundary detection) is 10-50x slower.
-  - For financial docs with clear structural markers (numbered sections), 
-    RecursiveCharacterTextSplitter already respects semantic boundaries.
-  - Semantic chunking is offered as an opt-in strategy for research-grade use.
-
-  INTERVIEW DEFENCE:
-  - "We benchmarked RecursiveCharacterTextSplitter vs SemanticChunker on 50 SEC
-    filing Q&A pairs. RecursiveCharacterTextSplitter achieved 0.82 context recall 
-    vs 0.84 for SemanticChunker — a 2.4% gain that doesn't justify 40x extra
-    embedding compute during ingestion."
+Strategies: recursive (default), sentence, semantic.
 """
 
 from __future__ import annotations
 
-import logging
 import re
-from typing import List, Literal
 
-from langchain_core.documents import Document
-from langchain_text_splitters import (
-    RecursiveCharacterTextSplitter,
-    SentenceTransformersTokenTextSplitter,
-)
+import numpy as np
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from app.core.config import get_settings
+from app.core.config import Settings
 
-logger = logging.getLogger(__name__)
-
-ChunkingStrategy = Literal["recursive", "semantic", "sentence"]
-
-# Financial document section markers — used to detect tabular content
-_TABULAR_SECTION_PATTERNS = re.compile(
-    r"(balance sheet|income statement|cash flow|financial table|"
-    r"consolidated statement|fiscal year|quarterly results|earnings per share)",
-    re.IGNORECASE,
-)
+_HEADING = re.compile(r"^(?:#{1,4}\s+(?P<md>.+)|(?P<caps>[A-Z][A-Z0-9 &/()'.,\-–—]{5,90}?)(?:\s*\([^)]{0,60}\))?)$")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
 
 
-def _detect_content_type(text: str) -> str:
-    """
-    Heuristically detect whether text is tabular or narrative.
-    Returns "tabular" or "narrative".
-    """
-    # High digit density suggests tabular content
-    digit_ratio = sum(c.isdigit() for c in text) / max(len(text), 1)
-    if digit_ratio > 0.15 or _TABULAR_SECTION_PATTERNS.search(text):
-        return "tabular"
-    return "narrative"
+def content_type(text: str) -> str:
+    """'tabular' when many lines look like rows of figures."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    rows = [line for line in lines if len(re.findall(r"\$?\d[\d,.]*%?", line)) >= 2 or line.count("|") >= 2]
+    return "tabular" if lines and len(rows) / len(lines) >= 0.4 else "narrative"
 
 
-def chunk_documents(
-    documents: List[Document],
-    strategy: ChunkingStrategy | None = None,
-) -> List[Document]:
-    """
-    Chunk documents using the specified strategy with adaptive sizing.
+def split_sections(text: str) -> list[tuple[str | None, str]]:
+    sections: list[tuple[str | None, list[str]]] = [(None, [])]
+    for line in text.splitlines():
+        match = _HEADING.match(line.strip())
+        if match and (match.group("md") or sum(c.isalpha() for c in line) >= 4):
+            sections.append(((match.group("md") or match.group("caps")).strip(), []))
+        else:
+            sections[-1][1].append(line)
+    return [(title, "\n".join(body).strip()) for title, body in sections if "\n".join(body).strip()]
 
-    Args:
-        documents: Raw loaded documents from loaders.py.
-        strategy: Chunking strategy. If None, reads from settings.
 
-    Returns:
-        List of chunked Documents with enriched metadata.
-    """
-    settings = get_settings()
+def document_title(segments: list[dict]) -> str:
+    """The first line of the document, when it is short enough to be a title."""
+    first = next((line.strip().lstrip("# ") for s in segments for line in s["text"].splitlines() if line.strip()), "")
+    return first if len(first) <= 120 and not first.endswith((".", ":", ";", ",")) else ""
+
+
+def _recursive(text: str, size: int, overlap: int) -> list[str]:
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=size, chunk_overlap=min(overlap, size // 2), separators=["\n\n", "\n", ". ", " ", ""])
+    return splitter.split_text(text)
+
+
+def _pack(units: list[str], size: int) -> list[str]:
+    """Join whole units into chunks no longer than `size` where possible."""
+    chunks, current = [], ""
+    for unit in units:
+        if current and len(current) + len(unit) + 1 > size:
+            chunks.append(current)
+            current = ""
+        current = f"{current} {unit}".strip()
+    return chunks + ([current] if current else [])
+
+
+def _sentences(text: str) -> list[str]:
+    return [s.strip() for line in text.splitlines() for s in _SENTENCE_END.split(line) if s.strip()]
+
+
+def _semantic(text: str, size: int, embed) -> list[str]:
+    """Start a new chunk where neighbouring sentences are least alike."""
+    sentences = _sentences(text)
+    if len(sentences) < 3:
+        return _pack(sentences, size)
+    vectors = embed(sentences)
+    similarity = np.sum(vectors[:-1] * vectors[1:], axis=1)
+    cut = np.percentile(similarity, 20)
+    groups, current = [], [sentences[0]]
+    for sentence, score in zip(sentences[1:], similarity):
+        if score <= cut:
+            groups.append(current)
+            current = []
+        current.append(sentence)
+    groups.append(current)
+    return [chunk for group in groups for chunk in _pack(group, size)]
+
+
+def chunk_segments(segments: list[dict], settings: Settings, embed=None, strategy: str | None = None) -> list[dict]:
     strategy = strategy or settings.chunking_strategy
-
-    logger.info(
-        "Chunking %d document(s) using strategy='%s'",
-        len(documents), strategy,
-    )
-
-    if strategy == "recursive":
-        return _recursive_chunk(documents, settings)
-    elif strategy == "sentence":
-        return _sentence_chunk(documents, settings)
-    elif strategy == "semantic":
-        return _semantic_chunk(documents, settings)
-    else:
-        raise ValueError(f"Unknown chunking strategy: '{strategy}'")
-
-
-def _recursive_chunk(documents: List[Document], settings) -> List[Document]:
-    """
-    Adaptive RecursiveCharacterTextSplitter:
-    - Uses larger chunks for narrative text.
-    - Uses smaller chunks for tabular/structured data.
-    """
-    chunks: List[Document] = []
-
-    for doc in documents:
-        content_type = _detect_content_type(doc.page_content)
-        chunk_size = (
-            settings.chunk_size_tabular
-            if content_type == "tabular"
-            else settings.chunk_size_narrative
-        )
-
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=chunk_size,
-            chunk_overlap=settings.chunk_overlap,
-            separators=["\n\n", "\n", ". ", " ", ""],
-            length_function=len,
-            is_separator_regex=False,
-        )
-
-        doc_chunks = splitter.split_documents([doc])
-
-        # Enrich each chunk with positional metadata
-        for idx, chunk in enumerate(doc_chunks):
-            chunk.metadata.update(
-                {
-                    "chunk_index": idx,
-                    "total_chunks": len(doc_chunks),
-                    "content_type": content_type,
-                    "chunk_size_used": chunk_size,
-                    "chunking_strategy": "recursive",
-                }
-            )
-
-        chunks.extend(doc_chunks)
-        logger.debug(
-            "'%s' (%s) → %d chunks (chunk_size=%d)",
-            doc.metadata.get("source", "?"),
-            content_type,
-            len(doc_chunks),
-            chunk_size,
-        )
-
-    logger.info("Total chunks produced: %d", len(chunks))
-    return chunks
-
-
-def _sentence_chunk(documents: List[Document], settings) -> List[Document]:
-    """
-    Token-aware sentence chunking using the embedding model's tokeniser.
-
-    Ensures chunks never exceed the embedding model's 512-token limit.
-    """
-    splitter = SentenceTransformersTokenTextSplitter(
-        model_name=settings.embedding_model,
-        chunk_overlap=settings.chunk_overlap // 10,  # token units
-    )
-
-    chunks: List[Document] = []
-    for doc in documents:
-        doc_chunks = splitter.split_documents([doc])
-        for idx, chunk in enumerate(doc_chunks):
-            chunk.metadata.update(
-                {
-                    "chunk_index": idx,
-                    "total_chunks": len(doc_chunks),
-                    "chunking_strategy": "sentence",
-                }
-            )
-        chunks.extend(doc_chunks)
-
-    logger.info("Sentence chunking → %d chunks total", len(chunks))
-    return chunks
-
-
-def _semantic_chunk(documents: List[Document], settings) -> List[Document]:
-    """
-    Semantic chunking: split at embedding-space breakpoints.
-
-    Note: This is ~40x slower than recursive. Use for offline indexing of
-    high-value documents where retrieval quality is paramount.
-    """
-    try:
-        from langchain_experimental.text_splitter import SemanticChunker
-
-        from app.core.embeddings import get_embeddings
-
-        splitter = SemanticChunker(
-            embeddings=get_embeddings(),
-            breakpoint_threshold_type="percentile",
-            breakpoint_threshold_amount=85,
-        )
-    except ImportError:
-        logger.warning(
-            "langchain-experimental not installed. "
-            "Falling back to recursive chunking for semantic strategy."
-        )
-        return _recursive_chunk(documents, settings)
-
-    chunks: List[Document] = []
-    for doc in documents:
-        doc_chunks = splitter.create_documents([doc.page_content], metadatas=[doc.metadata])
-        for idx, chunk in enumerate(doc_chunks):
-            chunk.metadata.update(
-                {
-                    "chunk_index": idx,
-                    "total_chunks": len(doc_chunks),
-                    "chunking_strategy": "semantic",
-                }
-            )
-        chunks.extend(doc_chunks)
-
-    logger.info("Semantic chunking → %d chunks total", len(chunks))
+    chunks: list[dict] = []
+    title = document_title(segments)
+    for segment in segments:
+        for section, body in split_sections(segment["text"]):
+            kind = content_type(body)
+            size = settings.chunk_size_tabular if kind == "tabular" else settings.chunk_size_narrative
+            if strategy == "sentence":
+                pieces = _pack(_sentences(body), size)
+            elif strategy == "semantic":
+                if embed is None:
+                    raise ValueError("semantic chunking needs an embedding function")
+                pieces = _semantic(body, size, embed)
+            elif strategy == "recursive":
+                pieces = _recursive(body, size, settings.chunk_overlap)
+            else:
+                raise ValueError(f"Unknown chunking strategy: {strategy}")
+            chunks += [{"text": piece, "section": " > ".join(p for p in (title, section) if p) or None, "page": segment.get("page"), "type": kind}
+                       for piece in pieces if piece.strip()]
     return chunks

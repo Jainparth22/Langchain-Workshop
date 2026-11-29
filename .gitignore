@@ -1,52 +1,16 @@
-# FinSight AI — Git Ignore
-# ──────────────────────────────────────────────────────────────────────────
-
-# Secrets — NEVER commit these
 .env
-*.key
-api_keys.txt
-api key.md
-
-# Python bytecode
+.env.*
+!.env.example
 __pycache__/
 *.py[cod]
-*$py.class
-*.pyo
-.Python
-
-# Virtual environments
 .venv/
 venv/
-env/
-ENV/
-
-# Data (persisted indexes — too large for git)
-data/faiss_index/
-data/finsight.db
-data/bm25_index.pkl
-
-# ML model cache (downloaded at runtime)
-.cache/
-*.bin
-*.pt
-*.onnx
-
-# Testing
+data/*.db
+data/*.db-*
+data/inbox/
 .pytest_cache/
-htmlcov/
-.coverage
-coverage.xml
-
-# Build artifacts
-dist/
-build/
-*.egg-info/
-
-# IDE
+.ruff_cache/
 .idea/
 .vscode/
-*.swp
-
-# OS
 .DS_Store
 Thumbs.db
