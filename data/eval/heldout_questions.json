@@ -1,5 +1,5 @@
 [
-  {"question": "How much did TechNova keep as profit after all costs and taxes?", "source": "technova", "evidence": ["$892 million", "892"]},
+  {"question": "How much did TechNova keep as profit after all costs and taxes?", "source": "technova", "evidence": ["$892 million", "Net Income                        892"]},
   {"question": "What were Northwind's bottom-line earnings?", "source": "northwind", "evidence": ["$432 million", "432"]},
   {"question": "What share of each TechNova sales dollar is left after direct costs?", "source": "technova", "evidence": ["55.4%"]},
   {"question": "What share of each Northwind sales dollar is left after direct costs?", "source": "northwind", "evidence": ["48.0%"]},

@@ -105,6 +105,22 @@ How to read this:
 - Fusion alone scored **below** dense search here. The reranker is what makes the difference, at roughly 0.5 to 0.8 s per query on CPU.
 - An earlier version of the new chunker scored 0.33 hit@3 with reranking, because most chunks did not say which company they came from. Adding the document title and section to each chunk, recognising more headings, and accepting both ways of writing a revenue figure gave the numbers above. These changes were made after seeing the questions, so treat the figures as development results, not held-out ones.
 
+### Reworded questions
+
+30 further questions ([`data/eval/heldout_questions.json`](data/eval/heldout_questions.json)) were written after the retrieval code was finished and before it was run on them. They avoid the reports' own wording ("bottom-line earnings" for net income). Reproduce with `python -m scripts.eval_retrieval --questions data/eval/heldout_questions.json`.
+
+| Mode | hit@1 | hit@3 | hit@5 | MRR@5 |
+|---|---|---|---|---|
+| BM25 only | 0.23 | 0.53 | 0.63 | 0.39 |
+| Dense only | 0.47 | 0.73 | 0.87 | 0.61 |
+| Hybrid (RRF) | 0.37 | 0.80 | 0.87 | 0.58 |
+| Hybrid + reranker | 0.73 | 0.80 | 0.90 | 0.78 |
+
+- With the reranker, hit@3 falls from **1.00 on the development questions to 0.80** here. Some of that is the harder wording and some is that the first set influenced the chunker; this test cannot separate the two.
+- The reranker still puts the right passage first far more often than the other modes. At three or five passages it is no better than plain fusion on this set.
+- Word matching suffers most from rewording, as expected.
+- The questions were written by an AI assistant that could read the reports, over the same two fictional documents. They test rewording, not new documents.
+
 ## Live check
 
 One run on 2026-11-29 with Groq's `gpt-oss-120b` and `gpt-oss-20b`, via `python -m scripts.eval_answers --ragas`:
