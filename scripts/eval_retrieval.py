@@ -1,6 +1,10 @@
 """Offline retrieval benchmark: BM25 vs dense vs hybrid vs hybrid + reranker.
 
     python -m scripts.eval_retrieval            (no API key, no language model)
+    python -m scripts.eval_retrieval --questions data/eval/heldout_questions.json
+
+heldout_questions.json holds reworded questions written after the retrieval code
+was finished and before it was run on them. Do not tune against them.
 
 A question counts as found at rank r if the r-th passage comes from the right
 company's report and contains one of the expected texts.
@@ -51,13 +55,14 @@ def evaluate(settings: Settings, embedder, reranker, questions: list[dict]) -> d
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategy", default=None, choices=["recursive", "sentence", "semantic"])
+    parser.add_argument("--questions", default="data/eval/questions.json")
     args = parser.parse_args()
     overrides = {"chunking_strategy": args.strategy} if args.strategy else {}
     settings = Settings(**overrides)
     embedder = SentenceEmbedder(settings.embedding_model, settings.device)
     reranker = CrossEncoderReranker(settings.reranker_model, settings.device)
     embedder(["warm up"]), reranker("warm up", ["warm up"])
-    questions = json.loads(Path("data/eval/questions.json").read_text(encoding="utf-8"))
+    questions = json.loads(Path(args.questions).read_text(encoding="utf-8"))
     report = evaluate(settings, embedder, reranker, questions)
 
     print(f"strategy={settings.chunking_strategy} chunks={report['chunks']} questions={report['questions']}")
